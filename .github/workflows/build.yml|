@@ -1,0 +1,78 @@
+name: Build WifiBench IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate source zip
+        id: src
+        run: |
+          ZIP=$(find . -maxdepth 2 -iname "*.zip" -not -path "./.git/*" | head -n 1)
+          if [ -z "$ZIP" ]; then
+            echo "::error::No .zip found in the repo root. Upload WifiBench-iOS.zip first."
+            exit 1
+          fi
+          echo "Using $ZIP"
+          mkdir -p _src
+          unzip -q "$ZIP" -d _src
+          if [ -f "_src/project.yml" ]; then
+            ROOT=_src
+          else
+            ROOT=$(find _src -maxdepth 3 -name project.yml -print -quit | xargs dirname)
+          fi
+          echo "Project root: $ROOT"
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project and build
+        working-directory: ${{ steps.src.outputs.root }}
+        run: |
+          xcodegen generate
+          xcodebuild \
+            -project WifiBench.xcodeproj \
+            -scheme WifiBench \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        working-directory: ${{ steps.src.outputs.root }}
+        run: |
+          mkdir -p Payload
+          cp -R "build/Build/Products/Release-iphoneos/WifiBench.app" Payload/
+          zip -qryX WifiBench-unsigned.ipa Payload
+          ls -lh WifiBench-unsigned.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WifiBench-unsigned-ipa
+          path: ${{ steps.src.outputs.root }}/WifiBench-unsigned.ipa
+          retention-days: 30
+
+      - name: Publish release
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: wifibench-${{ github.run_number }}
+          name: WifiBench unsigned build ${{ github.run_number }}
+          files: ${{ steps.src.outputs.root }}/WifiBench-unsigned.ipa
+          prerelease: true
