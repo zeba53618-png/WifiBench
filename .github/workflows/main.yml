@@ -19,18 +19,25 @@ jobs:
       - name: Locate source zip
         id: src
         run: |
+          set -euo pipefail
           ZIP=$(find . -maxdepth 2 -iname "*.zip" -not -path "./.git/*" | head -n 1)
           if [ -z "$ZIP" ]; then
             echo "::error::No .zip found in the repo root. Upload WifiBench-iOS.zip first."
             exit 1
           fi
           echo "Using $ZIP"
+          rm -rf _src
           mkdir -p _src
           unzip -q "$ZIP" -d _src
           if [ -f "_src/project.yml" ]; then
-            ROOT=_src
+            ROOT="$PWD/_src"
           else
-            ROOT=$(find _src -maxdepth 3 -name project.yml -print -quit | xargs dirname)
+            FOUND_YML=$(find _src -maxdepth 3 -name project.yml -print -quit)
+            if [ -z "$FOUND_YML" ]; then
+              echo "::error::project.yml not found inside $ZIP"
+              exit 1
+            fi
+            ROOT="$PWD/$(dirname "$FOUND_YML")"
           fi
           echo "Project root: $ROOT"
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
@@ -41,6 +48,7 @@ jobs:
       - name: Generate project and build
         working-directory: ${{ steps.src.outputs.root }}
         run: |
+          set -o pipefail
           xcodegen generate
           set +e
           xcodebuild \
@@ -50,23 +58,23 @@ jobs:
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
             -derivedDataPath build \
-            SWIFT_VERSION=5.0 \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build > build.log 2>&1
-          STATUS=$?
-          tail -n 80 build.log
+            build | tee build.log
+          STATUS=${PIPESTATUS[0]}
+          set -e
+
           if [ $STATUS -ne 0 ]; then
             echo "### Build errors" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
-            grep "error:" build.log | head -n 20 >> "$GITHUB_STEP_SUMMARY" || true
+            grep -E "error:|fatal error:" build.log | head -n 30 >> "$GITHUB_STEP_SUMMARY" || true
             echo '```' >> "$GITHUB_STEP_SUMMARY"
-            grep "error:" build.log | head -n 10 | while IFS= read -r line; do
+            grep -E "error:|fatal error:" build.log | head -n 10 | while IFS= read -r line; do
               echo "::error::$line"
             done
+            exit $STATUS
           fi
-          exit $STATUS
 
       - name: Upload build log on failure
         if: failure()
@@ -79,8 +87,15 @@ jobs:
       - name: Package IPA
         working-directory: ${{ steps.src.outputs.root }}
         run: |
+          set -euo pipefail
+          APP_PATH="build/Build/Products/Release-iphoneos/WifiBench.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::Built app not found at $APP_PATH"
+            exit 1
+          fi
+          rm -rf Payload WifiBench-unsigned.ipa
           mkdir -p Payload
-          cp -R "build/Build/Products/Release-iphoneos/WifiBench.app" Payload/
+          cp -R "$APP_PATH" Payload/
           zip -qryX WifiBench-unsigned.ipa Payload
           ls -lh WifiBench-unsigned.ipa
 
@@ -93,9 +108,8 @@ jobs:
 
       - name: Publish release
         continue-on-error: true
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: wifibench-${{ github.run_number }}
           name: WifiBench unsigned build ${{ github.run_number }}
           files: ${{ steps.src.outputs.root }}/WifiBench-unsigned.ipa
-          prerelease: true
